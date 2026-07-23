@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 
-// 仅保留确实在 UI 状态分发中使用的 KeyCode
 use crossterm::event::KeyCode;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -29,9 +28,9 @@ pub struct ResultsState {
     pub right_highlighted_idx: usize,
     pub right_scroll_offset: usize,
     
-    pub marked_for_deletion: HashSet<(usize, usize)>, // (组索引, 文件索引)
+    pub marked_for_deletion: HashSet<(usize, usize)>,
     pub focus: Focus,
-    pub message: Option<(String, bool)>, // (内容, 是否是错误信息)
+    pub message: Option<(String, bool)>,
 }
 
 pub enum AppState {
@@ -70,27 +69,64 @@ pub fn inside_rect(x: u16, y: u16, rect: Rect) -> bool {
     x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
+/// 核心修复：清洗路径字符串（剥离引号、展开波浪号 ~）
+fn sanitize_and_expand_path(input: &str) -> Option<PathBuf> {
+    let mut s = input.trim().to_string();
+    
+    // 1. 去除首尾的双引号 " 或单引号 '
+    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+        if s.len() >= 2 {
+            s = s[1..s.len() - 1].to_string();
+        }
+    }
+    s = s.trim().to_string();
+    
+    if s.is_empty() {
+        return None;
+    }
+    
+    // 2. 针对 Unix/macOS 系统展开波浪号 ~
+    if s.starts_with('~') {
+        if s == "~" {
+            if let Some(home) = std::env::var_os("HOME") {
+                return Some(PathBuf::from(home));
+            }
+        } else if s.starts_with("~/") || s.starts_with("~\\") {
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                let mut path = PathBuf::from(home);
+                path.push(&s[2..]);
+                return Some(path);
+            }
+        }
+    }
+    
+    Some(PathBuf::from(s))
+}
+
 pub fn start_scanning(app: &mut App) {
     if let AppState::Config { path_input, .. } = &app.state {
-        let path_str = path_input.trim().to_string();
-        if path_str.is_empty() {
-            app.state = AppState::Config {
-                path_input: path_str,
-                error_msg: Some("提示：请输入有效的目录路径。".to_string()),
-            };
-            return;
-        }
+        // 使用路径清洗函数处理输入
+        let sanitized = match sanitize_and_expand_path(path_input) {
+            Some(p) => p,
+            None => {
+                app.state = AppState::Config {
+                    path_input: path_input.clone(),
+                    error_msg: Some("提示：请输入有效的目录路径。".to_string()),
+                };
+                return;
+            }
+        };
 
-        let path = PathBuf::from(path_str);
+        let path_str = sanitized.to_string_lossy().into_owned();
         let (tx, rx) = channel();
-        let path_clone = path.clone();
+        let path_clone = sanitized.clone();
 
         let handle = thread::spawn(move || {
             run_scanner(path_clone, tx);
         });
 
         app.state = AppState::Scanning {
-            path: path.to_string_lossy().into_owned(),
+            path: path_str,
             progress_msg: "正在准备扫描工作...".to_string(),
             files_found: 0,
             rx,
